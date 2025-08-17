@@ -1,0 +1,100 @@
+const express = require('express');
+const cors = require('cors');
+const jwt = require('jsonwebtoken');
+const bodyParser = require('body-parser');
+require('dotenv').config();
+
+const { drivers, admin, jobs } = require('./mockdata');
+const sendSMS = require('./sms');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET || 'secret_tow';
+
+app.use(cors());
+app.use(bodyParser.json());
+
+// Middleware for protected routes
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return res.status(401).json({ message: 'No token' });
+
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) return res.status(403).json({ message: 'Invalid token' });
+    req.user = user;
+    next();
+  });
+}
+
+// Login (admin or driver)
+app.post('/api/login', (req, res) => {
+  const { email, password } = req.body;
+  if (email === admin.email && password === admin.password) {
+    const token = jwt.sign({ email, role: 'admin' }, JWT_SECRET);
+    return res.json({ token, role: 'admin' });
+  }
+
+  const driver = drivers.find(
+    d => d.email === email && d.password === password
+  );
+  if (driver) {
+    const token = jwt.sign({ email, role: 'driver', id: driver.id }, JWT_SECRET);
+    return res.json({ token, role: 'driver', driverId: driver.id, name: driver.name });
+  }
+
+  return res.status(401).json({ message: 'Invalid credentials' });
+});
+
+// Get all drivers (admin only)
+app.get('/api/drivers', authenticateToken, (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ message: 'Forbidden' });
+  res.json(drivers);
+});
+
+// Update driver status/location (driver only)
+app.post('/api/driver/update', authenticateToken, (req, res) => {
+  if (req.user.role !== 'driver') return res.status(403).json({ message: 'Forbidden' });
+  const { id } = req.user;
+  const { status, location } = req.body;
+  const driver = drivers.find(d => d.id === id);
+  if (!driver) return res.status(404).json({ message: 'Driver not found' });
+  if (status) driver.status = status;
+  if (location) driver.location = location;
+  res.json({ message: 'Updated', driver });
+});
+
+// Request tow (admin only)
+app.post('/api/request-tow', authenticateToken, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ message: 'Forbidden' });
+  const { details } = req.body;
+  const availableDrivers = drivers.filter(d => d.status === 'Available');
+  const job = {
+    id: jobs.length + 1,
+    details,
+    time: new Date().toISOString(),
+    drivers: availableDrivers.map(d => d.id)
+  };
+  jobs.push(job);
+
+  // Send SMS to available drivers
+  let smsResults = [];
+  for (const driver of availableDrivers) {
+    if (driver.phone) {
+      const smsResult = await sendSMS(driver.phone, `New tow request: ${details}`);
+      smsResults.push({ driver: driver.name, phone: driver.phone, smsResult });
+    }
+  }
+
+  res.json({ message: 'Tow request sent', job, smsResults });
+});
+
+// Get jobs (admin only)
+app.get('/api/jobs', authenticateToken, (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ message: 'Forbidden' });
+  res.json(jobs);
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+});
